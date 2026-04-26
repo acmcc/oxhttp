@@ -1,5 +1,24 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `Server::bind_listener(TcpListener)`: pass an already-bound TCP
+  listener to the server. Composes with `bind`. Enables socket
+  inheritance from `systemfd` / `listenfd` and from systemd socket
+  activation, plus tests that pre-bind to `:0` to discover the
+  assigned port.
+
+### Changed
+
+- Internal: extracted `accept_loop` and `handle_stream` helpers from
+  the body of `Server::spawn` so the address-bound and
+  listener-passed paths share their connection-handling logic
+  without a duplicated closure. `RequestHandler` type alias hides
+  the long `Arc<dyn Fn(&mut Request<Body>) -> Response<Body> +
+  Send + Sync + 'static>` signature.
+
 ## [0.3.2] - 2026-04-14
 
 ### Changed

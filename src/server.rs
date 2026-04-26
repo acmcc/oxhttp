@@ -40,9 +40,9 @@ use std::time::Duration;
 /// ```
 #[allow(missing_copy_implementations)]
 pub struct Server {
-    #[allow(clippy::type_complexity)]
-    on_request: Arc<dyn Fn(&mut Request<Body>) -> Response<Body> + Send + Sync + 'static>,
+    on_request: RequestHandler,
     socket_addrs: Vec<SocketAddr>,
+    listeners: Vec<TcpListener>,
     timeout: Option<Duration>,
     server: Option<HeaderValue>,
     max_num_thread: Option<usize>,
@@ -57,6 +57,7 @@ impl Server {
         Self {
             on_request: Arc::new(on_request),
             socket_addrs: Vec::new(),
+            listeners: Vec::new(),
             timeout: None,
             server: None,
             max_num_thread: None,
@@ -69,6 +70,40 @@ impl Server {
         if !self.socket_addrs.contains(&addr) {
             self.socket_addrs.push(addr);
         }
+        self
+    }
+
+    /// Ask the server to serve requests on an already-bound [`TcpListener`]
+    /// when spawned.
+    ///
+    /// This is the listener-passing entry point for callers that have
+    /// obtained the socket from somewhere other than the server's own
+    /// [`bind`](Self::bind) call. Typical use cases:
+    ///
+    /// * [`systemfd`](https://crates.io/crates/systemfd) +
+    ///   [`listenfd`](https://crates.io/crates/listenfd) for a dev loop
+    ///   that survives binary restarts without a port flap.
+    /// * Linux systemd socket activation.
+    /// * Tests that pre-bind to an ephemeral port (`:0`) so they can
+    ///   discover the assigned port before the server is spawned.
+    ///
+    /// Multiple `bind_listener` calls compose with each other and with
+    /// `bind` calls; the server will listen on every bound address and
+    /// every passed listener.
+    ///
+    /// ```no_run
+    /// use std::net::TcpListener;
+    /// use oxhttp::Server;
+    /// use oxhttp::model::{Body, Response};
+    ///
+    /// let listener = TcpListener::bind("127.0.0.1:0")?;
+    /// let server = Server::new(|_req| Response::builder().body(Body::from("home")).unwrap())
+    ///     .bind_listener(listener);
+    /// server.spawn()?.join()?;
+    /// # Result::<_,Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    pub fn bind_listener(mut self, listener: TcpListener) -> Self {
+        self.listeners.push(listener);
         self
     }
 
@@ -96,65 +131,119 @@ impl Server {
         self
     }
 
-    /// Spawns the server by listening to the given addresses.
+    /// Spawns the server by listening to the given addresses and on
+    /// any pre-bound listeners passed to [`bind_listener`](Self::bind_listener).
     ///
     /// Note that this is not blocking.
     /// To wait for the server to terminate indefinitely, call [`join`](ListeningServer::join) on the result.
     pub fn spawn(self) -> Result<ListeningServer> {
-        let timeout = self.timeout;
-        let thread_limit = self.max_num_thread.map(Semaphore::new);
-        let listener_threads = self.socket_addrs
-                .into_iter()
-                .map(|listener_addr| {
-                    let listener = TcpListener::bind(listener_addr)?;
-                    let thread_name = format!("{listener_addr}: listener thread of OxHTTP");
-                    let thread_limit = thread_limit.clone();
-                    let on_request = Arc::clone(&self.on_request);
-                    let server = self.server.clone();
-                    ThreadBuilder::new().name(thread_name).spawn(move || {
-                        for stream in listener.incoming() {
-                            match stream {
-                                Ok(stream) => {
-                                    let peer_addr = match stream.peer_addr() {
-                                        Ok(peer) => peer,
-                                        Err(error) => {
-                                            eprintln!("OxHTTP TCP error when attempting to get the peer address: {error}");
-                                            continue;
-                                        }
-                                    };
-                                    if let Err(error) = stream.set_nodelay(true) {
-                                        eprintln!("OxHTTP TCP error when attempting to set the TCP_NODELAY option: {error}");
-                                    }
-                                    let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
-                                    let thread_guard = thread_limit.as_ref().map(|s| s.lock());
-                                    let on_request = Arc::clone(&on_request);
-                                    let server = server.clone();
-                                    if let Err(error) = ThreadBuilder::new().name(thread_name).spawn(
-                                        move || {
-                                            if let Err(error) =
-                                                accept_request(stream, &*on_request, timeout, &server)
-                                            {
-                                                eprintln!(
-                                                    "OxHTTP TCP error when writing response to {peer_addr}: {error}"
-                                                )
-                                            }
-                                            drop(thread_guard);
-                                        }
-                                    ) {
-                                        eprintln!("OxHTTP thread spawn error: {error}");
-                                    }
-                                }
-                                Err(error) => {
-                                    eprintln!("OxHTTP TCP error when opening stream: {error}");
-                                }
-                            }
-                        }
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+        let Server {
+            on_request,
+            socket_addrs,
+            listeners,
+            timeout,
+            server,
+            max_num_thread,
+        } = self;
+        let thread_limit = max_num_thread.map(Semaphore::new);
+        let mut listener_threads =
+            Vec::with_capacity(socket_addrs.len() + listeners.len());
+        for listener_addr in socket_addrs {
+            let listener = TcpListener::bind(listener_addr)?;
+            listener_threads.push(spawn_listener_thread(
+                listener,
+                Arc::clone(&on_request),
+                server.clone(),
+                timeout,
+                thread_limit.clone(),
+            )?);
+        }
+        for listener in listeners {
+            listener_threads.push(spawn_listener_thread(
+                listener,
+                Arc::clone(&on_request),
+                server.clone(),
+                timeout,
+                thread_limit.clone(),
+            )?);
+        }
         Ok(ListeningServer {
             threads: listener_threads,
         })
+    }
+}
+
+type RequestHandler =
+    Arc<dyn Fn(&mut Request<Body>) -> Response<Body> + Send + Sync + 'static>;
+
+fn spawn_listener_thread(
+    listener: TcpListener,
+    on_request: RequestHandler,
+    server: Option<HeaderValue>,
+    timeout: Option<Duration>,
+    thread_limit: Option<Semaphore>,
+) -> Result<JoinHandle<()>> {
+    let thread_name = listener
+        .local_addr()
+        .map(|addr| format!("{addr}: listener thread of OxHTTP"))
+        .unwrap_or_else(|_| "listener thread of OxHTTP".to_owned());
+    ThreadBuilder::new()
+        .name(thread_name)
+        .spawn(move || accept_loop(listener, on_request, server, timeout, thread_limit))
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    on_request: RequestHandler,
+    server: Option<HeaderValue>,
+    timeout: Option<Duration>,
+    thread_limit: Option<Semaphore>,
+) {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => handle_stream(stream, &on_request, &server, timeout, &thread_limit),
+            Err(error) => {
+                eprintln!("OxHTTP TCP error when opening stream: {error}");
+            }
+        }
+    }
+}
+
+fn handle_stream(
+    stream: TcpStream,
+    on_request: &RequestHandler,
+    server: &Option<HeaderValue>,
+    timeout: Option<Duration>,
+    thread_limit: &Option<Semaphore>,
+) {
+    let peer_addr = match stream.peer_addr() {
+        Ok(peer) => peer,
+        Err(error) => {
+            eprintln!(
+                "OxHTTP TCP error when attempting to get the peer address: {error}"
+            );
+            return;
+        }
+    };
+    if let Err(error) = stream.set_nodelay(true) {
+        eprintln!(
+            "OxHTTP TCP error when attempting to set the TCP_NODELAY option: {error}"
+        );
+    }
+    let thread_name = format!("{peer_addr}: responding thread of OxHTTP");
+    let thread_guard = thread_limit.as_ref().map(|s| s.lock());
+    let on_request = Arc::clone(on_request);
+    let server = server.clone();
+    let spawn_result = ThreadBuilder::new().name(thread_name).spawn(move || {
+        if let Err(error) = accept_request(stream, &*on_request, timeout, &server) {
+            eprintln!(
+                "OxHTTP TCP error when writing response to {peer_addr}: {error}"
+            );
+        }
+        drop(thread_guard);
+    });
+    if let Err(error) = spawn_result {
+        eprintln!("OxHTTP thread spawn error: {error}");
     }
 }
 
@@ -417,6 +506,60 @@ mod tests {
             let mut output = vec![b'\0'; response.len()];
             stream.read_exact(&mut output)?;
             assert_eq!(String::from_utf8(output).unwrap(), response);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_listener() -> Result<()> {
+        // Pre-bind to :0 so the OS picks a free port; this is the
+        // "tests that pre-bind to discover the assigned port"
+        // motivation in `Server::bind_listener`'s doc-comment, and
+        // is also how `listenfd`-style socket inheritance arrives.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        Server::new(|_| Response::builder().body(Body::from("home")).unwrap())
+            .bind_listener(listener)
+            .with_server_name("OxHTTP/1.0")
+            .unwrap()
+            .with_global_timeout(Duration::from_secs(1))
+            .spawn()?;
+        sleep(Duration::from_millis(100));
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+        let request = b"GET / HTTP/1.1\nhost: localhost\nconnection:close\n\n";
+        let response = b"HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome";
+        stream.write_all(request)?;
+        let mut output = vec![b'\0'; response.len()];
+        stream.read_exact(&mut output)?;
+        assert_eq!(output, response);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bind_and_bind_listener_compose() -> Result<()> {
+        // The doc-comment promises that `bind` and `bind_listener`
+        // calls compose; verify by serving on one address-bound port
+        // and one listener-passed port from the same `Server`, and
+        // hitting both.
+        let bound_port: u16 = 9995;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let listener_port = listener.local_addr()?.port();
+        Server::new(|_| Response::builder().body(Body::from("home")).unwrap())
+            .bind((Ipv4Addr::LOCALHOST, bound_port))
+            .bind_listener(listener)
+            .with_server_name("OxHTTP/1.0")
+            .unwrap()
+            .with_global_timeout(Duration::from_secs(1))
+            .spawn()?;
+        sleep(Duration::from_millis(100));
+        let request = b"GET / HTTP/1.1\nhost: localhost\nconnection:close\n\n";
+        let response = b"HTTP/1.1 200 OK\r\nserver: OxHTTP/1.0\r\ncontent-length: 4\r\n\r\nhome";
+        for port in [bound_port, listener_port] {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+            stream.write_all(request)?;
+            let mut output = vec![b'\0'; response.len()];
+            stream.read_exact(&mut output)?;
+            assert_eq!(output, response, "response from port {port}");
         }
         Ok(())
     }
